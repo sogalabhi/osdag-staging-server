@@ -22,7 +22,8 @@ def run_command(args: list[str]) -> dict:
         args,
         capture_output=True,
         text=True,
-        cwd=REPO_PATH
+        cwd=REPO_PATH,
+        env=os.environ.copy()
     )
     return {
         "stdout": result.stdout.strip(),
@@ -62,7 +63,8 @@ def run_build_streaming() -> bool:
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
         text=True,
-        cwd=REPO_PATH
+        cwd=REPO_PATH,
+        env=os.environ.copy()
     )
 
     for line in process.stdout:
@@ -77,7 +79,6 @@ def run_build_streaming() -> bool:
 
     print(f"[deploy] done: docker compose up -d --build ({elapsed}s)")
     return True
-
 
 def run_deploy(branch: str, remote: str):
     total_start = time.time()
