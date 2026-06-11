@@ -1,0 +1,159 @@
+from fastapi import FastAPI, BackgroundTasks
+from pydantic import BaseModel
+import subprocess
+import os
+import time
+from dotenv import load_dotenv
+
+load_dotenv()
+
+app = FastAPI()
+
+REPO_PATH = os.getenv("TARGET_REPO_PATH")
+
+
+class DeployRequest(BaseModel):
+    branch: str
+    remote: str = "origin"
+
+
+def run_command(args: list[str]) -> dict:
+    result = subprocess.run(
+        args,
+        capture_output=True,
+        text=True,
+        cwd=REPO_PATH
+    )
+    return {
+        "stdout": result.stdout.strip(),
+        "stderr": result.stderr.strip(),
+        "returncode": result.returncode
+    }
+
+
+def run_step(args: list[str]) -> bool:
+    label = ' '.join(args)
+    print(f"[deploy] running: {label}")
+    start = time.time()
+
+    result = run_command(args)
+
+    elapsed = round(time.time() - start, 1)
+
+    if result["stdout"]:
+        print(f"[deploy] stdout: {result['stdout']}")
+    if result["stderr"]:
+        print(f"[deploy] stderr: {result['stderr']}")
+
+    if result["returncode"] != 0:
+        print(f"[deploy] FAILED at: {label} ({elapsed}s)")
+        return False
+
+    print(f"[deploy] done: {label} ({elapsed}s)")
+    return True
+
+
+def run_build_streaming() -> bool:
+    print(f"[deploy] running: docker compose up -d --build")
+    start = time.time()
+
+    process = subprocess.Popen(
+        ["docker", "compose", "up", "-d", "--build"],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        cwd=REPO_PATH
+    )
+
+    for line in process.stdout:
+        print(f"[build] {line}", end="")
+
+    process.wait()
+    elapsed = round(time.time() - start, 1)
+
+    if process.returncode != 0:
+        print(f"[deploy] FAILED at: docker compose up -d --build ({elapsed}s)")
+        return False
+
+    print(f"[deploy] done: docker compose up -d --build ({elapsed}s)")
+    return True
+
+
+def run_deploy(branch: str, remote: str):
+    total_start = time.time()
+    print(f"[deploy] ═══ starting: {remote}/{branch} ═══")
+
+    for step in [
+        ["git", "fetch", "--all"],
+        ["git", "checkout", branch],
+        ["git", "reset", "--hard", f"{remote}/{branch}"],
+        ["docker", "compose", "down", "--volumes", "--remove-orphans"],
+    ]:
+        if not run_step(step):
+            return
+
+    if not run_build_streaming():
+        return
+
+    total = round(time.time() - total_start, 1)
+    print(f"[deploy] ═══ done: {remote}/{branch} is live. total: {total}s ═══")
+
+
+@app.post("/api/deploy")
+def deploy(request: DeployRequest, background_tasks: BackgroundTasks):
+    background_tasks.add_task(run_deploy, request.branch, request.remote)
+    return {"success": True, "task": "initiated"}
+
+
+@app.get("/api/state")
+def get_state():
+    branch_result = run_command(["git", "branch", "--show-current"])
+
+    if branch_result["returncode"] != 0:
+        return {"error": "could not read git branch", "detail": branch_result["stderr"]}
+
+    ps_result = run_command(["docker", "compose", "ps", "--quiet"])
+
+    containers_running = (
+        ps_result["returncode"] == 0 and
+        len(ps_result["stdout"]) > 0
+    )
+
+    return {
+        "current_branch": branch_result["stdout"],
+        "containers_running": containers_running
+    }
+
+
+@app.get("/api/branches")
+def get_branches():
+    result = run_command(["git", "branch", "-r"])
+
+    if result["returncode"] != 0:
+        return {"error": "could not read branches", "detail": result["stderr"]}
+
+    raw_lines = result["stdout"].splitlines()
+
+    branches = []
+    for line in raw_lines:
+        cleaned = line.strip()
+        if "HEAD" in cleaned:
+            continue
+        branches.append(cleaned)
+
+    return {"branches": branches}
+
+
+@app.get("/api/logs")
+def get_logs(service: str):
+    result = run_command(
+        ["docker", "compose", "logs", "--tail=150", "--no-log-prefix", service]
+    )
+
+    if result["returncode"] != 0:
+        return {"error": "could not fetch logs", "detail": result["stderr"]}
+
+    return {
+        "service": service,
+        "logs": result["stdout"]
+    }
