@@ -11,6 +11,15 @@ app = FastAPI()
 
 REPO_PATH = os.getenv("TARGET_REPO_PATH")
 
+deploy_state = {
+    "status": "idle",
+    "branch": None,
+    "remote": None,
+    "step": None,
+    "started_at": None,
+    "finished_at": None,
+}
+
 
 class DeployRequest(BaseModel):
     branch: str
@@ -37,8 +46,9 @@ def run_step(args: list[str]) -> bool:
     print(f"[deploy] running: {label}")
     start = time.time()
 
-    result = run_command(args)
+    deploy_state["step"] = label
 
+    result = run_command(args)
     elapsed = round(time.time() - start, 1)
 
     if result["stdout"]:
@@ -57,6 +67,8 @@ def run_step(args: list[str]) -> bool:
 def run_build_streaming() -> bool:
     print(f"[deploy] running: docker compose up -d --build")
     start = time.time()
+
+    deploy_state["step"] = "docker compose up -d --build"
 
     process = subprocess.Popen(
         ["docker", "compose", "up", "-d", "--build"],
@@ -80,7 +92,17 @@ def run_build_streaming() -> bool:
     print(f"[deploy] done: docker compose up -d --build ({elapsed}s)")
     return True
 
+
 def run_deploy(branch: str, remote: str):
+    global deploy_state
+
+    deploy_state["status"] = "deploying"
+    deploy_state["branch"] = branch
+    deploy_state["remote"] = remote
+    deploy_state["step"] = None
+    deploy_state["started_at"] = time.time()
+    deploy_state["finished_at"] = None
+
     total_start = time.time()
     print(f"[deploy] ═══ starting: {remote}/{branch} ═══")
 
@@ -91,19 +113,45 @@ def run_deploy(branch: str, remote: str):
         ["docker", "compose", "down", "--volumes", "--remove-orphans"],
     ]:
         if not run_step(step):
+            deploy_state["status"] = "failed"
+            deploy_state["finished_at"] = time.time()
             return
 
     if not run_build_streaming():
+        deploy_state["status"] = "failed"
+        deploy_state["finished_at"] = time.time()
         return
 
     total = round(time.time() - total_start, 1)
     print(f"[deploy] ═══ done: {remote}/{branch} is live. total: {total}s ═══")
 
+    deploy_state["status"] = "done"
+    deploy_state["finished_at"] = time.time()
+
 
 @app.post("/api/deploy")
 def deploy(request: DeployRequest, background_tasks: BackgroundTasks):
+    if deploy_state["status"] == "deploying":
+        return {"success": False, "error": "a deploy is already in progress"}
+
     background_tasks.add_task(run_deploy, request.branch, request.remote)
     return {"success": True, "task": "initiated"}
+
+
+@app.get("/api/deploy-status")
+def get_deploy_status():
+    elapsed = None
+    if deploy_state["started_at"]:
+        end = deploy_state["finished_at"] or time.time()
+        elapsed = round(end - deploy_state["started_at"], 1)
+
+    return {
+        "status": deploy_state["status"],
+        "branch": deploy_state["branch"],
+        "remote": deploy_state["remote"],
+        "step": deploy_state["step"],
+        "elapsed_seconds": elapsed
+    }
 
 
 @app.get("/api/state")
@@ -143,6 +191,18 @@ def get_branches():
         branches.append(cleaned)
 
     return {"branches": branches}
+
+
+@app.get("/api/services")
+def get_services():
+    result = run_command(["docker", "compose", "ps", "--services"])
+
+    if result["returncode"] != 0:
+        return {"error": "could not fetch services", "detail": result["stderr"]}
+
+    services = [s for s in result["stdout"].splitlines() if s.strip()]
+
+    return {"services": services}
 
 
 @app.get("/api/logs")
