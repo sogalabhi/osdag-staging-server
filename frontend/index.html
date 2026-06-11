@@ -1,0 +1,340 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Osdag Staging</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+  <style>
+    body { font-family: 'Inter', system-ui, sans-serif; }
+    #branch-suggestions { max-height: 220px; overflow-y: auto; }
+    #log-output { font-family: 'JetBrains Mono', 'Fira Mono', monospace; font-size: 12px; }
+    .service-tab.active { background: #111827; color: #fff; }
+    .log-line.hidden { display: none; }
+    * { box-sizing: border-box; }
+  </style>
+</head>
+<body class="bg-gray-50 text-gray-900 min-h-screen">
+
+  <div class="max-w-4xl mx-auto px-6 py-10 space-y-6">
+
+    <div class="bg-white border border-gray-200 rounded-xl px-6 py-5 flex items-center justify-between">
+      <div>
+        <div class="text-xs font-semibold tracking-widest text-gray-400 uppercase mb-1">Osdag Staging Server</div>
+        <div class="text-2xl font-bold text-gray-900" id="header-branch">—</div>
+      </div>
+      <div class="flex items-center gap-2">
+        <span id="status-dot" class="inline-block w-2.5 h-2.5 rounded-full bg-gray-300"></span>
+        <span id="status-text" class="text-sm font-medium text-gray-500">Checking...</span>
+      </div>
+    </div>
+
+    <div class="bg-white border border-gray-200 rounded-xl px-6 py-5 space-y-4">
+      <div class="text-xs font-semibold tracking-widest text-gray-400 uppercase">Deploy</div>
+
+      <div class="relative">
+        <input
+          id="branch-input"
+          type="text"
+          placeholder="Search branch..."
+          autocomplete="off"
+          class="w-full border border-gray-200 rounded-lg px-4 py-2.5 text-sm text-gray-900 placeholder-gray-400 focus:outline-none focus:ring-2 focus:ring-gray-900 focus:border-transparent"
+        >
+        <div
+          id="branch-suggestions"
+          class="absolute z-10 w-full mt-1 bg-white border border-gray-200 rounded-lg shadow-lg hidden"
+        ></div>
+      </div>
+
+      <div class="flex items-center gap-4">
+        <button
+          id="deploy-btn"
+          disabled
+          class="px-5 py-2.5 bg-gray-900 text-white text-sm font-medium rounded-lg disabled:opacity-40 disabled:cursor-not-allowed hover:bg-gray-700 transition-colors"
+        >
+          Deploy
+        </button>
+        <span id="deploy-status-text" class="text-sm text-gray-500"></span>
+      </div>
+    </div>
+
+    <div class="bg-white border border-gray-200 rounded-xl px-6 py-5 space-y-4">
+      <div class="text-xs font-semibold tracking-widest text-gray-400 uppercase">Logs</div>
+
+      <div id="service-tabs" class="flex flex-wrap gap-2"></div>
+
+      <input
+        id="log-search"
+        type="text"
+        placeholder="Search logs..."
+        class="w-full border border-gray-200 rounded-lg px-4 py-2 text-sm text-gray-900 placeholder-gray-400 focus:outline-none focus:ring-2 focus:ring-gray-900 focus:border-transparent"
+      >
+
+      <div
+        id="log-output"
+        class="bg-gray-950 text-gray-100 rounded-lg p-4 h-96 overflow-y-auto whitespace-pre-wrap leading-relaxed"
+      >
+        <span class="text-gray-500">Select a service to view logs.</span>
+      </div>
+    </div>
+
+  </div>
+
+  <script>
+    const API = 'http://127.0.0.1:8001';
+
+    const state = {
+      allBranches: [],
+      selectedBranch: null,
+      activeService: null,
+      isDeploying: false,
+      logLines: [],
+    };
+
+    async function fetchState() {
+      try {
+        const res = await fetch(`${API}/api/state`);
+        const data = await res.json();
+        updateHeader(data);
+      } catch (e) {
+        updateHeader(null);
+      }
+    }
+
+    async function fetchBranches() {
+      try {
+        const res = await fetch(`${API}/api/branches`);
+        const data = await res.json();
+        state.allBranches = data.branches || [];
+      } catch (e) {}
+    }
+
+    async function fetchServices() {
+      try {
+        const res = await fetch(`${API}/api/services`);
+        const data = await res.json();
+        updateServiceTabs(data.services || []);
+      } catch (e) {}
+    }
+
+    async function fetchLogs() {
+      if (!state.activeService) return;
+      try {
+        const res = await fetch(`${API}/api/logs?service=${state.activeService}`);
+        const data = await res.json();
+        if (data.logs !== undefined) {
+          state.logLines = data.logs.split('\n');
+          renderLogs();
+        }
+      } catch (e) {}
+    }
+
+    async function fetchDeployStatus() {
+      try {
+        const res = await fetch(`${API}/api/deploy-status`);
+        const data = await res.json();
+        updateDeployStatus(data);
+      } catch (e) {}
+    }
+
+    function updateHeader(data) {
+      const dot = document.getElementById('status-dot');
+      const text = document.getElementById('status-text');
+      const branch = document.getElementById('header-branch');
+
+      if (!data || data.error) {
+        dot.className = 'inline-block w-2.5 h-2.5 rounded-full bg-gray-300';
+        text.textContent = 'Unreachable';
+        branch.textContent = '—';
+        return;
+      }
+
+      branch.textContent = data.current_branch || '—';
+
+      if (state.isDeploying) {
+        dot.className = 'inline-block w-2.5 h-2.5 rounded-full bg-yellow-400';
+        text.textContent = 'Deploying';
+      } else if (data.containers_running) {
+        dot.className = 'inline-block w-2.5 h-2.5 rounded-full bg-green-500';
+        text.textContent = 'Running';
+      } else {
+        dot.className = 'inline-block w-2.5 h-2.5 rounded-full bg-red-500';
+        text.textContent = 'Stopped';
+      }
+    }
+
+    function updateDeployStatus(data) {
+      const btn = document.getElementById('deploy-btn');
+      const statusText = document.getElementById('deploy-status-text');
+
+      if (data.status === 'deploying') {
+        state.isDeploying = true;
+        btn.disabled = true;
+        const elapsed = data.elapsed_seconds ? `${data.elapsed_seconds}s` : '';
+        const step = data.step ? `${data.step}` : '';
+        statusText.textContent = step ? `${step} ${elapsed}` : `Deploying... ${elapsed}`;
+      } else if (data.status === 'done') {
+        state.isDeploying = false;
+        btn.disabled = !state.selectedBranch;
+        statusText.textContent = `Deployed ${data.remote}/${data.branch}`;
+        fetchState();
+        fetchServices();
+      } else if (data.status === 'failed') {
+        state.isDeploying = false;
+        btn.disabled = !state.selectedBranch;
+        statusText.textContent = `Failed at: ${data.step}`;
+        statusText.classList.add('text-red-500');
+      } else {
+        state.isDeploying = false;
+        btn.disabled = !state.selectedBranch;
+        if (data.status === 'idle' && !statusText.textContent.startsWith('Deployed') && !statusText.textContent.startsWith('Failed')) {
+          statusText.textContent = '';
+        }
+      }
+    }
+
+    function updateServiceTabs(services) {
+      const container = document.getElementById('service-tabs');
+      container.innerHTML = '';
+      services.forEach(service => {
+        const btn = document.createElement('button');
+        btn.textContent = service;
+        btn.dataset.service = service;
+        btn.className = 'service-tab px-3 py-1.5 text-xs font-medium rounded-md border border-gray-200 text-gray-600 hover:bg-gray-100 transition-colors';
+        if (service === state.activeService) btn.classList.add('active');
+        btn.addEventListener('click', () => {
+          state.activeService = service;
+          document.querySelectorAll('.service-tab').forEach(t => t.classList.remove('active'));
+          btn.classList.add('active');
+          fetchLogs();
+        });
+        container.appendChild(btn);
+      });
+
+      if (!state.activeService && services.length > 0) {
+        state.activeService = services[0];
+        container.firstChild.classList.add('active');
+        fetchLogs();
+      }
+    }
+
+    function renderLogs() {
+      const output = document.getElementById('log-output');
+      const query = document.getElementById('log-search').value.toLowerCase();
+      const filtered = query
+        ? state.logLines.filter(line => line.toLowerCase().includes(query))
+        : state.logLines;
+
+      if (filtered.length === 0) {
+        output.textContent = query ? 'No matching lines.' : 'No logs yet.';
+        return;
+      }
+
+      output.textContent = filtered.join('\n');
+      output.scrollTop = output.scrollHeight;
+    }
+
+    function filterBranches(query) {
+      const box = document.getElementById('branch-suggestions');
+      if (!query) {
+        box.classList.add('hidden');
+        return;
+      }
+      const matches = state.allBranches.filter(b =>
+        b.toLowerCase().includes(query.toLowerCase())
+      ).slice(0, 12);
+
+      if (matches.length === 0) {
+        box.classList.add('hidden');
+        return;
+      }
+
+      box.innerHTML = '';
+      matches.forEach(branch => {
+        const item = document.createElement('div');
+        item.textContent = branch;
+        item.className = 'px-4 py-2.5 text-sm text-gray-700 cursor-pointer hover:bg-gray-50';
+        item.addEventListener('mousedown', () => {
+          selectBranch(branch);
+        });
+        box.appendChild(item);
+      });
+      box.classList.remove('hidden');
+    }
+
+    function selectBranch(branch) {
+      state.selectedBranch = branch;
+      document.getElementById('branch-input').value = branch;
+      document.getElementById('branch-suggestions').classList.add('hidden');
+      document.getElementById('deploy-btn').disabled = state.isDeploying;
+    }
+
+    async function triggerDeploy() {
+      if (!state.selectedBranch || state.isDeploying) return;
+
+      const parts = state.selectedBranch.split('/');
+      const remote = parts[0];
+      const branch = parts.slice(1).join('/');
+
+      const btn = document.getElementById('deploy-btn');
+      const statusText = document.getElementById('deploy-status-text');
+
+      btn.disabled = true;
+      state.isDeploying = true;
+      statusText.textContent = 'Starting...';
+      statusText.classList.remove('text-red-500');
+
+      try {
+        await fetch(`${API}/api/deploy`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ branch, remote }),
+        });
+      } catch (e) {
+        statusText.textContent = 'Could not reach server.';
+        btn.disabled = false;
+        state.isDeploying = false;
+      }
+    }
+
+    document.getElementById('branch-input').addEventListener('input', e => {
+      filterBranches(e.target.value);
+    });
+
+    document.getElementById('branch-input').addEventListener('blur', () => {
+      setTimeout(() => {
+        document.getElementById('branch-suggestions').classList.add('hidden');
+      }, 150);
+    });
+
+    document.getElementById('branch-input').addEventListener('focus', e => {
+      if (e.target.value) filterBranches(e.target.value);
+    });
+
+    document.getElementById('deploy-btn').addEventListener('click', triggerDeploy);
+
+    document.getElementById('log-search').addEventListener('input', renderLogs);
+
+    function startPolling() {
+      fetchState();
+      setInterval(fetchState, 5000);
+
+      fetchDeployStatus();
+      setInterval(fetchDeployStatus, 2000);
+
+      setInterval(() => {
+        if (!document.hidden) fetchLogs();
+      }, 2000);
+    }
+
+    async function init() {
+      await fetchBranches();
+      await fetchServices();
+      startPolling();
+    }
+
+    init();
+  </script>
+
+</body>
+</html>

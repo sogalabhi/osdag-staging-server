@@ -4,11 +4,19 @@ import subprocess
 import os
 import time
 from dotenv import load_dotenv
+from fastapi.staticfiles import StaticFiles
+from fastapi.responses import FileResponse
 
 load_dotenv()
 
 app = FastAPI()
 
+app.mount("/static", StaticFiles(directory="frontend"), name="static")
+
+@app.get("/")
+def serve_frontend():
+    return FileResponse("frontend/index.html")
+    
 REPO_PATH = os.getenv("TARGET_REPO_PATH")
 
 deploy_state = {
